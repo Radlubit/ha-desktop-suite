@@ -24,8 +24,6 @@ import shutil
 import socket
 import threading
 import urllib.parse
-import urllib.error
-import urllib.request
 import webbrowser
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -54,11 +52,8 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
-    QListWidgetItem,
-    QMenu,
     QMessageBox,
     QProgressBar,
-    QPushButton,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -185,7 +180,7 @@ def resource_path(name: str) -> Path:
 
 def read_version() -> str:
     vf = resource_path("VERSION")
-    return vf.read_text(encoding="utf-8").strip() if vf.exists() else "4.2.7"
+    return vf.read_text(encoding="utf-8").strip() if vf.exists() else "4.2.10"
 
 
 APP_VERSION = read_version()
@@ -197,6 +192,7 @@ try:
         download_update,
         launch_installer_and_restart,
     )
+    from update_dialog import UpdateAvailableDialog
 except ImportError:
     from ha_desktop.updater import (
         UpdateInfo,
@@ -204,8 +200,10 @@ except ImportError:
         download_update,
         launch_installer_and_restart,
     )
+    from ha_desktop.update_dialog import UpdateAvailableDialog
 
 GITHUB_REPO = "Radlubit/ha-desktop-suite"
+
 
 def _silence_noisy_loggers() -> None:
     for name in NOISY_LOGGERS:
@@ -295,6 +293,7 @@ def default_config() -> dict:
         "device_name": socket.gethostname(),
         "autostart": True,
         "debug_log": False,
+        "check_updates_on_start": True,
         "mqtt": {
             "host": "",
             "port": 1883,
@@ -1025,6 +1024,10 @@ class SettingsDialog(QDialog):
         log_row.addWidget(btn_logs)
         v_about.addLayout(log_row)
 
+        self.chk_check_updates_start = QCheckBox("Проверять обновления при запуске")
+        self.chk_check_updates_start.setChecked(bool(cfg.get("check_updates_on_start", True)))
+        v_about.addWidget(self.chk_check_updates_start)
+
         upd_row = QHBoxLayout()
         self.btn_check_update = QPushButton("Проверить обновления")
         self.btn_check_update.clicked.connect(self._check_updates_async)
@@ -1316,6 +1319,7 @@ class SettingsDialog(QDialog):
         cfg["dashboard_path"] = self.ed_path.text().strip() or "/"
         cfg["autostart"] = self.chk_autostart.isChecked()
         cfg["debug_log"] = self.chk_debug_log.isChecked()
+        cfg["check_updates_on_start"] = self.chk_check_updates_start.isChecked()
         cfg["mqtt"] = {
             "host": self.ed_mhost.text().strip() or (urllib.parse.urlparse(cfg["ha_url"]).hostname or ""),
             "port": self.sp_mport.value(),
@@ -1380,6 +1384,7 @@ class HADesktopController(QObject):
     sig_mqtt_status = Signal(str)
     sig_notify = Signal(dict)
     sig_open_url = Signal(str, bool)
+    sig_startup_update = Signal(object)
 
     def __init__(self, app: QApplication, cfg: dict, show_on_start: bool):
         super().__init__()
@@ -1393,6 +1398,7 @@ class HADesktopController(QObject):
         self._last_notify_url: str | None = None
         self._settings_open = False
         self._quitting = False
+        self._update_dialog: UpdateAvailableDialog | None = None
         self._toasts: list[NotificationToast] = []
         self._tray_actions: list[QAction] = []
         self._shortcuts: list[QShortcut] = []
@@ -1448,6 +1454,7 @@ class HADesktopController(QObject):
         self.sig_mqtt_status.connect(self._update_mqtt_status)
         self.sig_notify.connect(self._show_notification)
         self.sig_open_url.connect(self._open_url)
+        self.sig_startup_update.connect(self._on_startup_update_checked)
 
         self._start_ipc()
         self.mqtt = DesktopMQTTClient(
@@ -1460,6 +1467,9 @@ class HADesktopController(QObject):
             self._emit_open_url,
         )
         self.mqtt.start()
+
+        if self.cfg.get("check_updates_on_start", True):
+            QTimer.singleShot(5000, self._check_updates_on_startup)
 
     def _emit_open_url(self, url: str, in_panel: bool) -> None:
         self.sig_open_url.emit(url, in_panel)
@@ -1769,6 +1779,52 @@ class HADesktopController(QObject):
         if want_sound and (not IS_WINDOWS or not sent):
             self.backend.play_sound()
 
+    def _check_updates_on_startup(self) -> None:
+        if self._quitting or not self.cfg.get("check_updates_on_start", True):
+            return
+        log.debug("Автопроверка обновлений при запуске...")
+
+        def _worker() -> None:
+            info = check_latest_release(GITHUB_REPO, APP_VERSION)
+            try:
+                self.sig_startup_update.emit(info)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, name="ha-startup-update-check", daemon=True).start()
+
+    def _on_startup_update_checked(self, info: UpdateInfo) -> None:
+        if self._quitting:
+            return
+        if info.error:
+            log.debug("Автопроверка обновлений не удалась: %s", info.error)
+            return
+        if not info.available:
+            log.debug("Автопроверка обновлений: установлена актуальная версия v%s", APP_VERSION)
+            return
+        if self._settings_open:
+            QTimer.singleShot(3000, lambda: self._on_startup_update_checked(info))
+            return
+        if self._update_dialog is not None:
+            self._update_dialog.raise_()
+            self._update_dialog.activateWindow()
+            return
+
+        log.info("Найдено обновление v%s — показ окна обновления", info.latest_version)
+        dlg = UpdateAvailableDialog(info, IS_WINDOWS, on_request_quit=self._quit)
+        dlg.setWindowIcon(self.icon)
+        dlg.finished.connect(self._on_update_dialog_closed)
+        self._update_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _on_update_dialog_closed(self, _result: int) -> None:
+        dlg = self._update_dialog
+        self._update_dialog = None
+        if dlg is not None:
+            dlg.deleteLater()
+
     def _open_settings_deferred(self) -> None:
         QTimer.singleShot(0, self._open_settings)
 
@@ -1863,6 +1919,13 @@ class HADesktopController(QObject):
         log.info("Штатный выход из HA Desktop")
         self._blur_timer.stop()
         self._focus_watch_timer.stop()
+        if self._update_dialog is not None:
+            try:
+                self._update_dialog.close()
+                self._update_dialog.deleteLater()
+            except Exception:
+                pass
+            self._update_dialog = None
         try:
             self.app.applicationStateChanged.disconnect(self._on_app_state_changed)
         except Exception:

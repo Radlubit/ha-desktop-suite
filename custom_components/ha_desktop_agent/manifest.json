@@ -7,5 +7,5 @@
     "mqtt"
   ],
   "iot_class": "local_push",
-  "version": "4.2.10"
+  "version": "4.2.11"
 }
