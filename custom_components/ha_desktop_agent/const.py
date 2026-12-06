@@ -1,0 +1,6 @@
+DOMAIN = "ha_desktop_agent"
+CONF_PREFIX = "topic_prefix"
+DEFAULT_PREFIX = "ha_desktop"
+SIGNAL_NEW_DEVICE = f"{DOMAIN}_new_device"
+SIGNAL_DEVICE_UPDATE = f"{DOMAIN}_device_update"
+EVENT_NOTIFICATION_ACTION = f"{DOMAIN}_notification_action"
